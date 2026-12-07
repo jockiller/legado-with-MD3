@@ -24,10 +24,12 @@ object FirebaseManager {
 
     private fun applyState(context: Context, enabled: Boolean) {
         if (enabled) {
-            if (FirebaseApp.getApps(context).isEmpty()) {
-                FirebaseApp.initializeApp(context)
+            runCatching {
+                FirebaseApp.getApps(context).firstOrNull()
+                    ?: FirebaseApp.initializeApp(context)
+                    ?: return
+                FirebaseAnalytics.getInstance(context).setAnalyticsCollectionEnabled(true)
             }
-            FirebaseAnalytics.getInstance(context).setAnalyticsCollectionEnabled(true)
         } else {
             try {
                 if (FirebaseApp.getApps(context).isNotEmpty()) {

@@ -62,37 +62,6 @@ fun OtherConfigScreen(
                     )
                 }
 
-                SearchableSetting("other.update_to_variant_title") {
-                    DropdownListSettingItem(
-                        title = stringResource(R.string.update_to_variant_title),
-                        description = stringResource(R.string.update_to_variant_summary),
-                        selectedValue = state.updateToVariant,
-                        displayEntries = stringArrayResource(R.array.default_app_variant),
-                        entryValues = stringArrayResource(R.array.default_app_variant_value),
-                        onValueChange = { onIntent(OtherConfigIntent.UpdateToVariantChanged(it)) }
-                    )
-                }
-
-                SearchableSetting("other.update_endpoint_title") {
-                    DropdownListSettingItem(
-                        title = stringResource(R.string.update_endpoint_title),
-                        description = stringResource(R.string.update_endpoint_summary),
-                        selectedValue = state.updateEndpoint,
-                        displayEntries = stringArrayResource(R.array.update_endpoint),
-                        entryValues = stringArrayResource(R.array.update_endpoint_value),
-                        onValueChange = { onIntent(OtherConfigIntent.UpdateEndpointChanged(it)) }
-                    )
-                }
-
-                SearchableSetting("other.auto_check_update_on_start_title") {
-                    SwitchSettingItem(
-                        title = stringResource(R.string.auto_check_update_on_start_title),
-                        description = stringResource(R.string.auto_check_update_on_start_summary),
-                        checked = state.autoCheckUpdateOnStart,
-                        onCheckedChange = { onIntent(OtherConfigIntent.AutoCheckUpdateOnStartChanged(it)) }
-                    )
-                }
-
                 SearchableSetting("other.web_service_auto_start") {
                     SwitchSettingItem(
                         title = stringResource(R.string.web_service_auto_start),

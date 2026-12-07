@@ -1,0 +1,195 @@
+name: Custom Sherpa Release Build
+
+on:
+  push:
+    branches:
+      - custom/sherpa-tts
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: '构建类型（release 需要签名 Secrets；缺少时自动回退到 debug）'
+        required: true
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+      publish_release:
+        description: '构建 release 成功时同步发布到 GitHub Release'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-sherpa-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare pinned UI forks
+        uses: ./.github/actions/prepare-ui-forks
+
+      - name: Ensure Android SDK 37.2 platform
+        shell: bash
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under ANDROID_HOME=${ANDROID_HOME}"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-37.2" "build-tools;37.0.0"
+
+      - name: Cache Sherpa-ONNX TTS assets
+        uses: actions/cache@v4
+        with:
+          path: |
+            modules/sherpa-tts/libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar
+            modules/sherpa-tts/src/main/assets/vits-piper-zh_CN-xiao_ya-medium
+          key: sherpa-tts-2.0.3-xiao-ya-medium-v1
+
+      - name: Prepare and verify Sherpa-ONNX TTS assets
+        run: python3 scripts/prepare-sherpa-tts.py
+
+      - name: Remove Aliyun mirrors (unreliable in CI)
+        run: sed -i '/maven.aliyun.com/d' settings.gradle
+
+      - name: Compute version metadata
+        shell: bash
+        run: |
+          MAJOR=$(grep '^VERSION_MAJOR=' app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          MINOR=$(grep '^VERSION_MINOR=' app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          PATCH=$(grep '^VERSION_PATCH=' app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          BASE_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+          COMMIT_NUMBER=$((30000 + COMMIT_COUNT))
+          {
+            echo "BASE_VERSION=${BASE_VERSION}"
+            echo "SHORT_SHA=${SHORT_SHA}"
+            echo "COMMIT_NUMBER=${COMMIT_NUMBER}"
+            echo "APP_VERSION_NAME=${BASE_VERSION}-sherpa"
+            echo "RELEASE_TAG=sherpa-v${BASE_VERSION}-${SHORT_SHA}"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Sherpa TTS unit tests
+        run: bash scripts/run-gradle-with-retry.sh ./gradlew :modules:sherpa-tts:testDebugUnitTest --no-daemon --no-configuration-cache
+
+      - name: Build APK
+        shell: bash
+        env:
+          REQUESTED_TYPE: ${{ inputs.build_type || 'release' }}
+          CUSTOM_SIGNING_KEY: ${{ secrets.CUSTOM_SIGNING_KEY }}
+          CUSTOM_KEYSTORE_PASSWORD: ${{ secrets.CUSTOM_KEYSTORE_PASSWORD }}
+          CUSTOM_KEY_ALIAS: ${{ secrets.CUSTOM_KEY_ALIAS }}
+          CUSTOM_KEY_PASSWORD: ${{ secrets.CUSTOM_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          KEYSTORE_PATH="${RUNNER_TEMP}/custom-release.jks"
+          cleanup() { rm -f "$KEYSTORE_PATH"; }
+          trap cleanup EXIT
+
+          HAS_SECRETS=false
+          if [ -n "$CUSTOM_SIGNING_KEY" ] && [ -n "$CUSTOM_KEYSTORE_PASSWORD" ] && [ -n "$CUSTOM_KEY_ALIAS" ] && [ -n "$CUSTOM_KEY_PASSWORD" ]; then
+            HAS_SECRETS=true
+          fi
+
+          if [ "$REQUESTED_TYPE" != "debug" ] && [ "$HAS_SECRETS" = "true" ]; then
+            printf '%s' "$CUSTOM_SIGNING_KEY" | base64 -d > "$KEYSTORE_PATH"
+            bash scripts/run-gradle-with-retry.sh ./gradlew :app:assembleAppCoreRelease \
+              -PRELEASE_STORE_FILE="$KEYSTORE_PATH" \
+              -PRELEASE_STORE_PASSWORD="$CUSTOM_KEYSTORE_PASSWORD" \
+              -PRELEASE_KEY_ALIAS="$CUSTOM_KEY_ALIAS" \
+              -PRELEASE_KEY_PASSWORD="$CUSTOM_KEY_PASSWORD" \
+              --no-daemon --no-configuration-cache
+            ACTUAL_MODE="release"
+            APK_DIR="app/build/outputs/apk/appCore/release"
+          else
+            if [ "$REQUESTED_TYPE" != "debug" ]; then
+              echo "::warning::未配置完整的签名 Secrets（CUSTOM_SIGNING_KEY / CUSTOM_KEYSTORE_PASSWORD / CUSTOM_KEY_ALIAS / CUSTOM_KEY_PASSWORD），自动回退到 appCoreDebug 构建。"
+            fi
+            bash scripts/run-gradle-with-retry.sh ./gradlew :app:assembleAppCoreDebug --no-daemon --no-configuration-cache
+            ACTUAL_MODE="debug"
+            APK_DIR="app/build/outputs/apk/appCore/debug"
+          fi
+
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          mkdir -p "$DIST_DIR"
+          for abi in arm64-v8a armeabi-v7a universal; do
+            SRC_APK="${APK_DIR}/app-app-core-${abi}-${ACTUAL_MODE}.apk"
+            if [ ! -f "$SRC_APK" ]; then
+              echo "::error::Expected APK missing: ${SRC_APK}"
+              exit 1
+            fi
+            cp "$SRC_APK" "${DIST_DIR}/legado-xiao_ya-${BASE_VERSION}-${SHORT_SHA}-${abi}-${ACTUAL_MODE}.apk"
+          done
+
+          {
+            echo "ACTUAL_MODE=${ACTUAL_MODE}"
+            echo "DIST_DIR=${DIST_DIR}"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: legado-xiao_ya-${{ env.BASE_VERSION }}-${{ env.SHORT_SHA }}-${{ env.ACTUAL_MODE }}
+          path: ${{ env.DIST_DIR }}/*.apk
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: env.ACTUAL_MODE == 'release' && (github.event_name == 'push' || inputs.publish_release == true)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="基于 HapeLee/legado-with-MD3 (${BASE_VERSION}, ${SHORT_SHA}) 构建，内置 sherpa-onnx 2.0.3 与小雅离线语音（arm64-v8a 推荐现代手机安装）。"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${DIST_DIR}/"*.apk --clobber
+          else
+            gh release create "$RELEASE_TAG" "${DIST_DIR}/"*.apk \
+              --target "$GITHUB_SHA" \
+              --title "阅读·小雅 ${BASE_VERSION} (${SHORT_SHA})" \
+              --notes "$NOTES"
+          fi
+
+      - name: Write build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## 阅读·小雅构建结果"
+            echo "- 构建模式: \`${ACTUAL_MODE:-failed}\`"
+            echo "- 版本号: \`${APP_VERSION_NAME}\` (versionCode \`$((10000 + COMMIT_NUMBER))\`)"
+            echo "- 提交: \`${SHORT_SHA}\`"
+            if [ -d "${DIST_DIR:-}" ]; then
+              echo ""
+              echo "| 文件名 | 大小 |"
+              echo "| :--- | :--- |"
+              for f in "${DIST_DIR}"/*.apk; do
+                [ -f "$f" ] || continue
+                echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

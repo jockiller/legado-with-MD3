@@ -256,6 +256,8 @@ abstract class BaseReadAloudService : BaseService(),
     private var navigateByChapter = ReadConfig.mediaButtonPerNext
     private val finishChapterTimerLock = Any()
     private var finishChapterAtIndex = NO_FINISH_CHAPTER
+    @Volatile
+    private var pausedAtChapterEnd: Boolean = false
 
     /**
      * 章节定时的剩余章数；`null` 表示未开启。
@@ -444,6 +446,7 @@ abstract class BaseReadAloudService : BaseService(),
     }
 
     private fun stopReadAloudService() {
+        pausedAtChapterEnd = false
         requestStop()
         // 配乐是第二条 MediaPlayer，不受朗读停止意图影响：这里先按停，
         // 不然 onDestroy 之前那一小段还在放，用户看到的就是「朗读停了 BGM 还在播」
@@ -458,6 +461,7 @@ abstract class BaseReadAloudService : BaseService(),
         requestedChapterPosition: Int?,
     ) {
         if (stopRequested) return
+        pausedAtChapterEnd = false
         // 每次"从指定位置开始朗读"都是新会话：恢复页面跟随朗读（手动脱离后点"从此处朗读"等）
         sessionStore.restoreReadAloudFollow()
         clearFinishChapterTimerIfChapterChanged(bookSession.chapterIndex)
@@ -749,6 +753,7 @@ abstract class BaseReadAloudService : BaseService(),
     open fun play() {
         readAloudBgm.resume()
         if (stopRequested) return
+        pausedAtChapterEnd = false
         if (useWakeLock) {
             wakeLock.acquire()
             wifiLock?.acquire()
@@ -800,6 +805,11 @@ abstract class BaseReadAloudService : BaseService(),
     /** 准备中更新播放意图，准备失败时重试当前会话的章节。 */
     protected fun resumeAfterPreparation(): Boolean {
         if (stopRequested) return true
+        if (pausedAtChapterEnd) {
+            pausedAtChapterEnd = false
+            nextChapter()
+            return true
+        }
         if (playAfterPreparation != null) {
             playAfterPreparation = true
             resumeReadAloudInternal()
@@ -956,6 +966,7 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun switchChapter(index: Int, play: Boolean) {
         if (index < 0 || stopRequested) return
+        pausedAtChapterEnd = false
         val bookUrl = bookSession.book?.bookUrl ?: return
         val bookGeneration = bookSession.state.value.generation
         val generation = ++prepareReadAloudGeneration
@@ -1319,12 +1330,14 @@ abstract class BaseReadAloudService : BaseService(),
                         }
                     }
                     if (timeMinute == PlaybackTimer.MIN_MINUTES) {
-                        if (!finishChapter) {
-                            ReadAloud.stop(this@BaseReadAloudService)
-                        }
                         sessionStore.updateTimer(timeMinute)
                         postEvent(EventBus.READ_ALOUD_DS, timeMinute)
-                        upReadAloudNotification()
+                        if (!finishChapter) {
+                            dsJob = null
+                            pauseReadAloud(abandonFocus = true)
+                        } else {
+                            upReadAloudNotification()
+                        }
                         break
                     }
                 }
@@ -1893,6 +1906,7 @@ abstract class BaseReadAloudService : BaseService(),
     abstract fun aloudServicePendingIntent(actionStr: String): PendingIntent?
 
     open fun prevChapter() {
+        pausedAtChapterEnd = false
         // 只清分钟模式装的章末臂标；章节配额的计数跨章保留，否则「读 N 章」永远数不满
         clearFinishChapterFlag()
         bookSession.upReadTime()
@@ -1902,6 +1916,7 @@ abstract class BaseReadAloudService : BaseService(),
     }
 
     open fun nextChapter() {
+        pausedAtChapterEnd = false
         clearFinishChapterFlag()
         bookSession.upReadTime()
         AppLog.putDebug("${readerReadAloudChapter?.title} 朗读结束跳转下一章并朗读")
@@ -1928,9 +1943,7 @@ abstract class BaseReadAloudService : BaseService(),
             }
             when (decision.action) {
                 ChapterCompletionAction.STOP -> {
-                    // 先标记停止，避免提交末页触发重排时重新启动朗读。章末不是最后一次
-                    // TTS/音频进度回调的位置：引擎可能只上报段首，或已把下一段游标归零。
-                    requestStop()
+                    // 章末定时到期后保存章末进度并暂停，保留朗读模式供用户继续播放下一章
                     if (bookSession.chapterIndex == chapterIndex) {
                         val end = ((readerReadAloudChapter?.chapterLength ?: 1) - 1).coerceAtLeast(0)
                         currentProgress = end
@@ -1944,7 +1957,8 @@ abstract class BaseReadAloudService : BaseService(),
                             )
                         }
                     }
-                    stopSelf()
+                    pausedAtChapterEnd = true
+                    pauseReadAloud(abandonFocus = true)
                 }
 
                 ChapterCompletionAction.ADVANCE -> {

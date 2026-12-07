@@ -77,27 +77,7 @@ class AboutViewModel(
         }
     }
 
-    private fun checkUpdate() {
-        _uiState.update { it.copy(dialog = AboutDialog.CheckingUpdate) }
-        AppUpdate.gitHubUpdate?.run {
-            check(viewModelScope)
-                .onSuccess { updateInfo ->
-                    _uiState.update {
-                        it.copy(
-                            dialog = null,
-                            sheet = AboutSheet.Update(updateInfo)
-                        )
-                    }
-                }.onError { e ->
-                    _uiState.update { it.copy(dialog = null) }
-                    _effects.tryEmit(
-                        AboutEffect.ShowToast("${context.getString(R.string.check_update)}\n${e.localizedMessage}")
-                    )
-                }.onFinally {
-                    _uiState.update { it.copy(dialog = null) }
-                }
-        }
-    }
+    private fun checkUpdate() = Unit
 
     private fun showMdFile(title: String, fileName: String) {
         execute {

@@ -86,13 +86,11 @@ import io.legado.app.help.config.LocalConfig
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.http.LocalNetworkBlockedNotifier
 import io.legado.app.help.storage.Backup
-import io.legado.app.help.update.AppUpdateGitHub
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.model.AudioPlay
 import io.legado.app.model.VideoPlay
 import io.legado.app.service.WebService
 import io.legado.app.ui.widget.components.modalBottomSheet.MarkdownSheet
-import io.legado.app.ui.about.UpdateDialog
 import io.legado.app.ui.book.audio.AudioPlayViewModel
 import io.legado.app.ui.book.video.enterVideoPip
 import io.legado.app.ui.book.read.ReadAloudControlsRequestBus
@@ -167,8 +165,6 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
 
         /** 播放页收起后等待的时长：期间若重新展开（听书 ⇄ 朗读切换）就不还原本地系统栏状态。 */
         private const val SYSTEM_BARS_RESTORE_DELAY_MILLIS = 200L
-
-        private val startupUpdateCheckGate = ProcessStartupUpdateCheckGate()
 
         @Volatile
         var hasActiveReadBookRoute: Boolean = false
@@ -443,9 +439,6 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         super.onCreate(savedInstanceState)
 
         if (checkStartupRoute()) return
-        val shouldAutoCheckUpdate = startupUpdateCheckGate.consume(
-            otherSettingsGateway.currentSettings.autoCheckUpdateOnStart
-        )
 
         // 智能自启：如果上次是手动开启状态（web_service_auto 为 true），则自启；
         // 本地网络权限缺失时先申请，磁贴等入口也通过该 extra 转发到这里。
@@ -465,10 +458,6 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         }
 
         lifecycleScope.launch {
-            // 有新版本先提示更新，用户关闭后再走版本更新日志，避免两个弹窗叠在一起
-            if (shouldAutoCheckUpdate) {
-                checkUpdateOnStart()
-            }
             //版本更新
             upVersion()
             //备份同步
@@ -1163,56 +1152,13 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
     }
 
     /**
-     * 启动时的版本检查：检查失败（离线、镜像不可用、已是最新）静默跳过，
-     * 有新版本才弹窗，并等到弹窗关闭再继续启动流程。
-     */
-    private suspend fun checkUpdateOnStart() {
-        val updateInfo = try {
-            AppUpdateGitHub.checkNow()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            return
-        }
-        suspendCancellableCoroutine { continuation ->
-            val dialog = UpdateDialog(updateInfo)
-            dialog.setOnDismissListener {
-                if (continuation.isActive) continuation.resume(Unit)
-            }
-            continuation.invokeOnCancellation { dialog.dismissAllowingStateLoss() }
-            runCatching { showDialogFragment(dialog) }
-                .onFailure { if (continuation.isActive) continuation.resume(Unit) }
-        }
-    }
-
-    /**
      * 版本更新日志
      */
     private suspend fun upVersion() = suspendCoroutine<Unit?> { block ->
-        if (LocalConfig.versionCode == appInfo.versionCode) {
-            block.resume(null)
-            return@suspendCoroutine
+        if (LocalConfig.versionCode != appInfo.versionCode) {
+            LocalConfig.versionCode = appInfo.versionCode
         }
-        LocalConfig.versionCode = appInfo.versionCode
-        if (!BuildConfig.DEBUG) {
-            lifecycleScope.launch {
-                try {
-                    val info = AppUpdateGitHub.getReleaseByTag(BuildConfig.VERSION_NAME)
-                    if (info != null) {
-                        val dialog = UpdateDialog(info, UpdateDialog.Mode.VIEW_LOG)
-                        dialog.setOnDismissListener { block.resume(null) }
-                        showDialogFragment(dialog)
-                    } else {
-                        block.resume(null)
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    block.resume(null)
-                }
-            }
-        } else {
-            block.resume(null)
-        }
+        block.resume(null)
     }
 
     /**

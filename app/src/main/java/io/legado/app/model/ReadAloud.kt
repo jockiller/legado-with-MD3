@@ -27,6 +27,7 @@ import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.startForegroundServiceCompat
 import io.legado.app.utils.toastOnUi
+import io.legado.sherpatts.SherpaOfflineTtsEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -145,12 +146,18 @@ object ReadAloud {
                 return HttpReadAloudService::class.java
             }
         if (ttsEngine.isNullOrBlank()) {
-            setSystemCoordinatorDefault(ttsEngine)
-            findCoordinatorHttpSeed()?.let {
-                httpTTS = it
-                return HttpReadAloudService::class.java
-            }
-            return TTSReadAloudService::class.java
+            val defaultSherpa = appDb.httpTTSDao.get(SherpaOfflineTtsEngine.DEFAULT_HTTP_TTS_ID)
+                ?: HttpTTS(
+                    id = SherpaOfflineTtsEngine.DEFAULT_HTTP_TTS_ID,
+                    name = SherpaOfflineTtsEngine.DEFAULT_HTTP_TTS_NAME,
+                    url = SherpaOfflineTtsEngine.DEFAULT_URL,
+                    contentType = "audio/wav",
+                )
+            httpTTS = defaultSherpa
+            coordinatorDefaultEngineType = ReadAloudVoice.ENGINE_HTTP
+            coordinatorDefaultEngineId = defaultSherpa.id.toString()
+            coordinatorDefaultSpeakerId = ""
+            return HttpReadAloudService::class.java
         }
         if (StringUtils.isNumeric(ttsEngine)) {
             httpTTS = appDb.httpTTSDao.get(ttsEngine.toLong())

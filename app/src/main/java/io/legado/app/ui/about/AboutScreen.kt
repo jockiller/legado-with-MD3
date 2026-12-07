@@ -168,12 +168,6 @@ private fun MaterialAboutScreen(
                         contentDescription = stringResource(R.string.about_open_github)
                     )
                 }
-                FilledTonalIconButton(onClick = { onIntent(AboutIntent.CheckUpdate) }) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_import),
-                        contentDescription = stringResource(R.string.check_update)
-                    )
-                }
             }
 
             SplicedColumnGroup(

@@ -75,6 +75,7 @@ import io.legado.app.help.readaloud.playback.PlaybackSpeedLimits
 import io.legado.app.help.readaloud.playback.ReadAloudAudioStore
 import io.legado.app.help.readaloud.playback.SystemTtsFileSynthesizer
 import io.legado.app.help.readaloud.playback.httpTtsAudioCacheSourceKey
+import io.legado.sherpatts.SherpaOfflineTtsEngine
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
 import io.legado.app.service.readaloud.ReadAloudBookSession
@@ -1624,6 +1625,9 @@ class HttpReadAloudService : BaseReadAloudService(),
 
     private fun hasFileSynthesisCue(): Boolean {
         val default = ReadAloud.httpTTS ?: return false
+        if (SherpaOfflineTtsEngine.isSherpaUrl(default.url)) {
+            return true
+        }
         if (playbackQueue.isEmpty) {
             return needsFileSynthesis(listOf(voiceForCue(playbackQueue, 0, default).engineType))
         }

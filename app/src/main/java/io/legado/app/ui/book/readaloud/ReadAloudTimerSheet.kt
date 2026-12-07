@@ -1,12 +1,20 @@
 package io.legado.app.ui.book.readaloud
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
@@ -21,6 +29,7 @@ import io.legado.app.ui.widget.components.settingItem.TinyDropdownSettingItem
 import io.legado.app.ui.widget.components.settingItem.TinySliderSettingItem
 import io.legado.app.ui.widget.components.settingItem.TinySwitchSettingItem
 import io.legado.app.ui.widget.components.tabRow.CardTabRow
+import io.legado.app.ui.widget.components.text.AppText
 import kotlin.math.roundToInt
 
 /**
@@ -119,30 +128,54 @@ fun ReadAloudTimerSheet(
                 onValueChangeFinished = { onSetChapters(chaptersPreview.roundToInt()) },
             )
         } else {
-            val minutePresets = listOf(0, 10, 15, 20, 25, 30, 45, 60, 90, 120, 180)
-            val minuteDisplayEntries = minutePresets.map { min ->
-                if (min == 0) closeLabel
-                else resources.getString(R.string.timer_m, min)
-            }.toTypedArray()
-            val minuteEntryValues = minutePresets.map { it.toString() }.toTypedArray()
+            val minutePresets = listOf(5, 10, 15, 20, 30)
             val currentMinutes = minutesPreview.roundToInt()
-            val currentMinutesDisplay = if (currentMinutes == 0) closeLabel
-            else resources.getString(R.string.timer_m, currentMinutes)
 
-            TinyDropdownSettingItem(
-                title = stringResource(R.string.timer_preset_duration),
-                selectedValue = currentMinutes.toString(),
-                selectedDisplay = currentMinutesDisplay,
-                displayEntries = minuteDisplayEntries,
-                entryValues = minuteEntryValues,
-                modifier = Modifier.padding(bottom = 4.dp),
-                color = LegadoTheme.colorScheme.surfaceContainerHigh,
-                onValueChange = { valueStr ->
-                    val minutes = valueStr.toIntOrNull() ?: 0
-                    minutesPreview = minutes.toFloat()
-                    onSetMinutes(minutes)
-                },
+            AppText(
+                text = stringResource(R.string.timer_preset_duration),
+                style = LegadoTheme.typography.labelMedium,
+                color = LegadoTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 6.dp),
             )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                minutePresets.forEach { min ->
+                    val selected = currentMinutes == min
+                    Surface(
+                        onClick = {
+                            minutesPreview = min.toFloat()
+                            onSetMinutes(min)
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 36.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) {
+                            LegadoTheme.colorScheme.primaryContainer
+                        } else {
+                            LegadoTheme.colorScheme.surfaceContainerHigh
+                        },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            AppText(
+                                text = "${min}分钟",
+                                style = LegadoTheme.typography.labelMedium,
+                                color = if (selected) {
+                                    LegadoTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    LegadoTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
             TinySliderSettingItem(
                 title = stringResource(R.string.set_timer),
                 description = stringResource(R.string.timer_m, PlaybackTimer.MAX_MINUTES),
