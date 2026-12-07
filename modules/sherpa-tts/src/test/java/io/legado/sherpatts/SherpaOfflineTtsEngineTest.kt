@@ -1,7 +1,9 @@
 package io.legado.sherpatts
 
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.io.path.createTempDirectory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -46,5 +48,32 @@ class SherpaOfflineTtsEngineTest {
         assertEquals(-32767, buf.getShort(44).toInt())
         assertEquals(0, buf.getShort(46).toInt())
         assertEquals(32767, buf.getShort(48).toInt())
+    }
+
+    @Test
+    fun `buildProviderConfigContent disables intra and inter op thread spinning`() {
+        val content = SherpaOfflineTtsEngine.buildProviderConfigContent()
+        assertTrue(content.contains("SessionConfig.session.intra_op.allow_spinning=0"))
+        assertTrue(content.contains("SessionConfig.session.inter_op.allow_spinning=0"))
+    }
+
+    @Test
+    fun `resolveProvider writes readable ORT config when cacheDir is provided`() {
+        assertEquals("cpu", SherpaOfflineTtsEngine.resolveProvider(null))
+        val tempDir = createTempDirectory("sherpa-ort-test").toFile()
+        try {
+            val resolved = SherpaOfflineTtsEngine.resolveProvider(tempDir)
+            assertTrue(resolved.startsWith("cpu:"))
+            val configFile = File(resolved.removePrefix("cpu:"))
+            assertTrue(configFile.isFile)
+            assertEquals(SherpaOfflineTtsEngine.buildProviderConfigContent(), configFile.readText())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `release is safe when engine has not been initialized`() {
+        SherpaOfflineTtsEngine.release()
     }
 }

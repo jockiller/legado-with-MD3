@@ -1,1 +1,2 @@
 -keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class io.legado.sherpatts.SherpaOfflineTtsEngine$CancellationCallback { *; }

@@ -232,6 +232,7 @@ abstract class BaseReadAloudService : BaseService(),
     internal var speechPlan = emptyList<SpeechPlanItem>()
     internal var playbackQueue = ReadAloudPlaybackQueue.Empty
     internal var playbackCursor: ReadAloudPlaybackCursor? = null
+    @Volatile
     internal var nowSpeak: Int = 0
     internal var readAloudNumber: Int = 0
     internal var readerReadAloudChapter: ReaderReadAloudChapter? = null
@@ -760,6 +761,9 @@ abstract class BaseReadAloudService : BaseService(),
         }
         isRun = true
         pause = false
+        if (timeMinute > PlaybackTimer.MIN_MINUTES && dsJob?.isActive != true) {
+            doDs()
+        }
         needResumeOnAudioFocusGain = false
         needResumeOnCallStateIdle = false
         upMediaSessionPlaybackState(PlaybackStateCompat.STATE_PLAYING)
@@ -825,6 +829,9 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun resumeReadAloudInternal() {
         pause = false
+        if (timeMinute > PlaybackTimer.MIN_MINUTES && dsJob?.isActive != true) {
+            doDs()
+        }
         needResumeOnAudioFocusGain = false
         needResumeOnCallStateIdle = false
         upReadAloudNotification()
@@ -1308,7 +1315,7 @@ abstract class BaseReadAloudService : BaseService(),
         upReadAloudNotification()
         dsJob?.cancel()
         dsJob = null
-        if (timeMinute == PlaybackTimer.MIN_MINUTES) return
+        if (timeMinute == PlaybackTimer.MIN_MINUTES || pause) return
         dsJob = lifecycleScope.launch {
             while (isActive) {
                 delay(60000)

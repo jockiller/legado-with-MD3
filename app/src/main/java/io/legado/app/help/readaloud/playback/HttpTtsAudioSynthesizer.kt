@@ -65,11 +65,16 @@ class HttpTtsAudioSynthesizer(private val repository: HttpTtsRepository) {
         }
         if (SherpaOfflineTtsEngine.isSherpaUrl(source.url)) {
             currentCoroutineContext().ensureActive()
+            val callerJob = ownerJob ?: currentCoroutineContext()[Job]
             val wavBytes = withContext(Dispatchers.Default) {
+                val activeJob = currentCoroutineContext()[Job]
                 SherpaOfflineTtsEngine.synthesizeToWavBytes(
                     context = appCtx,
                     text = text,
                     speedSetting = source.speed,
+                    shouldContinue = {
+                        (callerJob?.isActive != false) && (activeJob?.isActive != false)
+                    },
                 )
             }
             currentCoroutineContext().ensureActive()

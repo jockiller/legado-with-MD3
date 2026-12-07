@@ -6,6 +6,7 @@ import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
@@ -22,10 +23,10 @@ object SherpaOfflineTtsEngine {
 
     private const val DEFAULT_SAMPLE_RATE = 22050
     private const val SILENT_DURATION_MS = 150
-    private const val DEFAULT_THREADS = 2
+    private const val DEFAULT_THREADS = 1
+    private const val ORT_CONFIG_FILE_NAME = "sherpa_ort_cpu.config"
 
-    private val initLock = Any()
-    private val inferenceLock = Any()
+    private val engineLock = Any()
 
     @Volatile
     private var ttsInstance: OfflineTts? = null
@@ -43,52 +44,98 @@ object SherpaOfflineTtsEngine {
         text: String,
         speedSetting: Int? = 5,
         sid: Int = 0,
+        shouldContinue: () -> Boolean = { true },
     ): ByteArray {
+        if (!shouldContinue()) return ByteArray(0)
         val cleanedText = text.trim()
-        val tts = getOrCreateTts(context.applicationContext)
-        val sampleRate = runCatching { tts.sampleRate() }
-            .getOrDefault(DEFAULT_SAMPLE_RATE)
-            .takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
-
-        if (cleanedText.isEmpty()) {
-            return silentWav(sampleRate)
-        }
-
+        val appContext = context.applicationContext
         val speed = mapSpeedSetting(speedSetting)
-        val audio = synchronized(inferenceLock) {
-            tts.generate(text = cleanedText, sid = sid, speed = speed)
+        return synchronized(engineLock) {
+            if (!shouldContinue()) return@synchronized ByteArray(0)
+            val tts = getOrCreateTtsLocked(appContext)
+            val sampleRate = runCatching { tts.sampleRate() }
+                .getOrDefault(DEFAULT_SAMPLE_RATE)
+                .takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
+
+            if (cleanedText.isEmpty()) {
+                return@synchronized silentWav(sampleRate)
+            }
+
+            val audio = tts.generateWithCallback(
+                text = cleanedText,
+                sid = sid,
+                speed = speed,
+                callback = CancellationCallback(shouldContinue),
+            )
+            if (!shouldContinue()) {
+                return@synchronized ByteArray(0)
+            }
+            val effectiveRate = audio.sampleRate.takeIf { it > 0 } ?: sampleRate
+            if (audio.samples.isEmpty()) {
+                return@synchronized silentWav(effectiveRate)
+            }
+            encodePcm16Wav(audio.samples, effectiveRate)
         }
-        val effectiveRate = audio.sampleRate.takeIf { it > 0 } ?: sampleRate
-        if (audio.samples.isEmpty()) {
-            return silentWav(effectiveRate)
-        }
-        return encodePcm16Wav(audio.samples, effectiveRate)
     }
 
-    private fun getOrCreateTts(appContext: Context): OfflineTts {
-        ttsInstance?.let { return it }
-        return synchronized(initLock) {
-            ttsInstance?.let { return@synchronized it }
-            val config = OfflineTtsConfig(
-                model = OfflineTtsModelConfig(
-                    vits = OfflineTtsVitsModelConfig(
-                        model = "$DEFAULT_MODEL_DIR/zh_CN-xiao_ya-medium.onnx",
-                        lexicon = "$DEFAULT_MODEL_DIR/lexicon.txt",
-                        tokens = "$DEFAULT_MODEL_DIR/tokens.txt",
-                    ),
-                    numThreads = DEFAULT_THREADS,
-                    debug = false,
-                    provider = "cpu",
-                ),
-                ruleFsts = "$DEFAULT_MODEL_DIR/phone.fst," +
-                    "$DEFAULT_MODEL_DIR/date.fst," +
-                    "$DEFAULT_MODEL_DIR/number.fst",
-            )
-            OfflineTts(
-                assetManager = appContext.assets,
-                config = config,
-            ).also { ttsInstance = it }
+    internal class CancellationCallback(
+        private val shouldContinue: () -> Boolean,
+    ) : (FloatArray) -> Int {
+        override fun invoke(samples: FloatArray): Int = if (shouldContinue()) 1 else 0
+    }
+
+    /** Releases the native ONNX Runtime session and worker threads when idle or stopped. */
+    fun release() {
+        synchronized(engineLock) {
+            ttsInstance?.runCatching { release() }
+            ttsInstance = null
         }
+    }
+
+    internal fun buildProviderConfigContent(): String =
+        "SessionConfig.session.intra_op.allow_spinning=0\n" +
+            "SessionConfig.session.inter_op.allow_spinning=0\n"
+
+    internal fun resolveProvider(cacheDir: File?): String {
+        val dir = cacheDir ?: return "cpu"
+        val configFile = runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            File(dir, ORT_CONFIG_FILE_NAME).apply {
+                val expected = buildProviderConfigContent()
+                if (!isFile || readText() != expected) {
+                    writeText(expected)
+                }
+            }
+        }.getOrNull() ?: return "cpu"
+        // sherpa-onnx C++ terminates the process if a provider config path cannot be opened.
+        return if (configFile.isFile && configFile.canRead()) {
+            "cpu:${configFile.absolutePath}"
+        } else {
+            "cpu"
+        }
+    }
+
+    private fun getOrCreateTtsLocked(appContext: Context): OfflineTts {
+        ttsInstance?.let { return it }
+        val config = OfflineTtsConfig(
+            model = OfflineTtsModelConfig(
+                vits = OfflineTtsVitsModelConfig(
+                    model = "$DEFAULT_MODEL_DIR/zh_CN-xiao_ya-medium.onnx",
+                    lexicon = "$DEFAULT_MODEL_DIR/lexicon.txt",
+                    tokens = "$DEFAULT_MODEL_DIR/tokens.txt",
+                ),
+                numThreads = DEFAULT_THREADS,
+                debug = false,
+                provider = resolveProvider(appContext.cacheDir),
+            ),
+            ruleFsts = "$DEFAULT_MODEL_DIR/phone.fst," +
+                "$DEFAULT_MODEL_DIR/date.fst," +
+                "$DEFAULT_MODEL_DIR/number.fst",
+        )
+        return OfflineTts(
+            assetManager = appContext.assets,
+            config = config,
+        ).also { ttsInstance = it }
     }
 
     private fun silentWav(sampleRate: Int): ByteArray {
