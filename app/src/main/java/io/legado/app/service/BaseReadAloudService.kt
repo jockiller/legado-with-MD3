@@ -102,6 +102,7 @@ import splitties.systemservices.notificationManager
 import splitties.systemservices.powerManager
 import splitties.systemservices.telephonyManager
 import splitties.systemservices.wifiManager
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 朗读服务
@@ -259,6 +260,7 @@ abstract class BaseReadAloudService : BaseService(),
     private var finishChapterAtIndex = NO_FINISH_CHAPTER
     @Volatile
     private var pausedAtChapterEnd: Boolean = false
+    private val timerRearmTracker = ReadAloudTimerRearmTracker()
 
     /**
      * 章节定时的剩余章数；`null` 表示未开启。
@@ -389,6 +391,7 @@ abstract class BaseReadAloudService : BaseService(),
         }
         isRun = false
         pause = true
+        timerRearmTracker.clear()
         currentChapterIndex = -1
         currentProgress = 0
         abandonFocus()
@@ -448,6 +451,7 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun stopReadAloudService() {
         pausedAtChapterEnd = false
+        timerRearmTracker.clear()
         requestStop()
         // 配乐是第二条 MediaPlayer，不受朗读停止意图影响：这里先按停，
         // 不然 onDestroy 之前那一小段还在放，用户看到的就是「朗读停了 BGM 还在播」
@@ -761,6 +765,7 @@ abstract class BaseReadAloudService : BaseService(),
         }
         isRun = true
         pause = false
+        rearmTimerIfPausedByExpiry()
         if (timeMinute > PlaybackTimer.MIN_MINUTES && dsJob?.isActive != true) {
             doDs()
         }
@@ -829,6 +834,7 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun resumeReadAloudInternal() {
         pause = false
+        rearmTimerIfPausedByExpiry()
         if (timeMinute > PlaybackTimer.MIN_MINUTES && dsJob?.isActive != true) {
             doDs()
         }
@@ -1249,6 +1255,8 @@ abstract class BaseReadAloudService : BaseService(),
         when (ReadAloudTimerMode.fromStorage(ReadConfig.readAloudTimerMode)) {
             ReadAloudTimerMode.Minute -> {
                 val minutes = PlaybackTimer.normalize(ReadConfig.ttsTimer)
+                synchronized(finishChapterTimerLock) { chapterQuota = null }
+                sessionStore.updateTimerChapters(0)
                 timeMinute = minutes
                 doDs()
                 if (minutes > 0) {
@@ -1259,11 +1267,19 @@ abstract class BaseReadAloudService : BaseService(),
             ReadAloudTimerMode.Chapter -> {
                 val chapters = PlaybackTimer.normalizeChapters(ReadConfig.readAloudTimerChapters)
                 synchronized(finishChapterTimerLock) { chapterQuota = chapters.takeIf { it > 0 } }
-                sessionStore.updateTimer(PlaybackTimer.MIN_MINUTES)
+                timeMinute = PlaybackTimer.MIN_MINUTES
+                doDs()
+                sessionStore.updateTimerChapters(chapters)
                 if (chapters > 0) {
                     toastOnUi(appCtx.getString(R.string.timer_chapters, chapters))
                 }
             }
+        }
+    }
+
+    private fun rearmTimerIfPausedByExpiry() {
+        if (timerRearmTracker.consumeOnPlaybackResume()) {
+            applyPersistedTimer()
         }
     }
 
@@ -1274,6 +1290,7 @@ abstract class BaseReadAloudService : BaseService(),
      * 分钟模式的修饰项，用户调分钟数不应顺手取消一个已经在等的章末停读。
      */
     private fun setTimer(minute: Int) {
+        timerRearmTracker.clear()
         synchronized(finishChapterTimerLock) { chapterQuota = null }
         sessionStore.updateTimerChapters(0)
         timeMinute = minute
@@ -1281,6 +1298,7 @@ abstract class BaseReadAloudService : BaseService(),
     }
 
     private fun addTimer() {
+        timerRearmTracker.clear()
         synchronized(finishChapterTimerLock) { chapterQuota = null }
         sessionStore.updateTimerChapters(0)
         timeMinute = PlaybackTimer.addIncrement(timeMinute)
@@ -1294,6 +1312,7 @@ abstract class BaseReadAloudService : BaseService(),
      * 换章不算取消。用户改用分钟模式时才交给 [setTimer] 一起清。
      */
     private fun setTimerChapters(chapters: Int) {
+        timerRearmTracker.clear()
         val quota = PlaybackTimer.normalizeChapters(chapters).takeIf { it > 0 }
         synchronized(finishChapterTimerLock) {
             chapterQuota = quota
@@ -1341,6 +1360,7 @@ abstract class BaseReadAloudService : BaseService(),
                         postEvent(EventBus.READ_ALOUD_DS, timeMinute)
                         if (!finishChapter) {
                             dsJob = null
+                            timerRearmTracker.markPausedByTimerExpiry()
                             pauseReadAloud(abandonFocus = true)
                         } else {
                             upReadAloudNotification()
@@ -1933,48 +1953,51 @@ abstract class BaseReadAloudService : BaseService(),
 
     /** Handles a playback engine's natural chapter boundary atomically with timer expiry. */
     protected fun completeCurrentChapter() {
-        synchronized(finishChapterTimerLock) {
-            val chapterIndex = readerReadAloudChapter?.chapterIndex ?: currentChapterIndex
-            val decision = decideChapterCompletion(
+        val chapterIndex = readerReadAloudChapter?.chapterIndex ?: currentChapterIndex
+        val decision = synchronized(finishChapterTimerLock) {
+            decideChapterCompletion(
                 durChapterIndex = bookSession.chapterIndex,
                 finishedChapterIndex = chapterIndex,
                 finishChapterAtIndex = finishChapterAtIndex,
                 chapterQuota = chapterQuota,
-            )
-            if (decision.clearTimer) {
-                finishChapterAtIndex = NO_FINISH_CHAPTER
-            }
-            if (decision.remainingChapters != null) {
-                chapterQuota = decision.remainingChapters
-                sessionStore.updateTimerChapters(decision.remainingChapters ?: 0)
-            }
-            when (decision.action) {
-                ChapterCompletionAction.STOP -> {
-                    // 章末定时到期后保存章末进度并暂停，保留朗读模式供用户继续播放下一章
-                    if (bookSession.chapterIndex == chapterIndex) {
-                        val end = ((readerReadAloudChapter?.chapterLength ?: 1) - 1).coerceAtLeast(0)
-                        currentProgress = end
-                        bookSession.updateProgress(end, forceSave = true)
-                    }
-                    if (followsReader()) {
-                        readerReadAloudChapter?.let { chapter ->
-                            ReadBook.syncReadAloudPage(
-                                chapterIndex = chapter.chapterIndex,
-                                chapterPos = (chapter.chapterLength - 1).coerceAtLeast(0),
-                            )
-                        }
-                    }
-                    pausedAtChapterEnd = true
-                    pauseReadAloud(abandonFocus = true)
+            ).also { resolved ->
+                if (resolved.clearTimer) {
+                    finishChapterAtIndex = NO_FINISH_CHAPTER
                 }
-
-                ChapterCompletionAction.ADVANCE -> {
-                    // synchronized is reentrant, so nextChapter() may clear the same state safely.
-                    nextChapter()
+                if (resolved.remainingChapters != null) {
+                    chapterQuota = activeChapterQuotaAfter(resolved.remainingChapters)
                 }
-
-                ChapterCompletionAction.SKIP -> Unit
             }
+        }
+        if (decision.remainingChapters != null) {
+            sessionStore.updateTimerChapters(decision.remainingChapters)
+        }
+        when (decision.action) {
+            ChapterCompletionAction.STOP -> {
+                // 章末定时到期后保存章末进度并暂停，保留朗读模式供用户继续播放下一章
+                if (bookSession.chapterIndex == chapterIndex) {
+                    val end = ((readerReadAloudChapter?.chapterLength ?: 1) - 1).coerceAtLeast(0)
+                    currentProgress = end
+                    bookSession.updateProgress(end, forceSave = true)
+                }
+                if (followsReader()) {
+                    readerReadAloudChapter?.let { chapter ->
+                        ReadBook.syncReadAloudPage(
+                            chapterIndex = chapter.chapterIndex,
+                            chapterPos = (chapter.chapterLength - 1).coerceAtLeast(0),
+                        )
+                    }
+                }
+                pausedAtChapterEnd = true
+                timerRearmTracker.markPausedByTimerExpiry()
+                pauseReadAloud(abandonFocus = true)
+            }
+
+            ChapterCompletionAction.ADVANCE -> {
+                nextChapter()
+            }
+
+            ChapterCompletionAction.SKIP -> Unit
         }
     }
 
@@ -2345,3 +2368,27 @@ internal inline fun findReadAloudPageIndex(
     }
     return targetPageIndex
 }
+
+/**
+ * 追踪「因定时到点而自动暂停」的状态，以便再次播放时按持久化配置重新进入定时。
+ *
+ * 与原版「到点即停止服务、重播时由 onCreate 调 applyPersistedTimer」保持一致，
+ * 同时区分手动暂停（保留剩余定时）与暂停期间手动改定时（以新设置为准）。
+ */
+internal class ReadAloudTimerRearmTracker {
+    private val pausedByTimerExpiry = AtomicBoolean(false)
+
+    fun markPausedByTimerExpiry() {
+        pausedByTimerExpiry.set(true)
+    }
+
+    fun clear() {
+        pausedByTimerExpiry.set(false)
+    }
+
+    /** 仅在「因定时到点暂停」后首次恢复播放时返回 true，并原子清除标记。 */
+    fun consumeOnPlaybackResume(): Boolean = pausedByTimerExpiry.compareAndSet(true, false)
+}
+
+internal fun activeChapterQuotaAfter(remainingChapters: Int): Int? =
+    remainingChapters.takeIf { it > 0 }
