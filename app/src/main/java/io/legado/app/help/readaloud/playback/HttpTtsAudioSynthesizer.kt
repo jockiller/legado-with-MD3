@@ -5,8 +5,6 @@ import io.legado.app.data.repository.HttpTtsRepository
 import io.legado.app.domain.model.readaloud.ReadAloudVoice
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.model.analyzeRule.AnalyzeUrl
-import io.legado.sherpatts.SherpaOfflineTtsEngine
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -23,7 +21,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Response
-import splitties.init.appCtx
 
 /** 试听、实时、后台和流式朗读共用源脚本、Cookie、登录检查与源级配额。 */
 class HttpTtsAudioSynthesizer(private val repository: HttpTtsRepository) {
@@ -62,23 +59,6 @@ class HttpTtsAudioSynthesizer(private val repository: HttpTtsRepository) {
         require(voice == null ||
             (voice.engineType == ReadAloudVoice.ENGINE_HTTP && voice.engineId == source.id.toString())) {
             "HTTP TTS 音色与源不匹配"
-        }
-        if (SherpaOfflineTtsEngine.isSherpaUrl(source.url)) {
-            currentCoroutineContext().ensureActive()
-            val callerJob = ownerJob ?: currentCoroutineContext()[Job]
-            val wavBytes = withContext(Dispatchers.Default) {
-                val activeJob = currentCoroutineContext()[Job]
-                SherpaOfflineTtsEngine.synthesizeToWavBytes(
-                    context = appCtx,
-                    text = text,
-                    speedSetting = source.speed,
-                    shouldContinue = {
-                        (callerJob?.isActive != false) && (activeJob?.isActive != false)
-                    },
-                )
-            }
-            currentCoroutineContext().ensureActive()
-            return ByteArrayInputStream(wavBytes)
         }
         val quota = HttpTtsSynthesisLimiter.shared.acquire(source.id.toString(), source.synthesisThreadCount)
         val activeCall = AtomicReference<Call?>()

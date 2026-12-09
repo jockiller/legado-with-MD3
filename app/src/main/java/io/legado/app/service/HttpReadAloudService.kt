@@ -75,7 +75,6 @@ import io.legado.app.help.readaloud.playback.PlaybackSpeedLimits
 import io.legado.app.help.readaloud.playback.ReadAloudAudioStore
 import io.legado.app.help.readaloud.playback.SystemTtsFileSynthesizer
 import io.legado.app.help.readaloud.playback.httpTtsAudioCacheSourceKey
-import io.legado.sherpatts.SherpaOfflineTtsEngine
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
 import io.legado.app.service.readaloud.ReadAloudBookSession
@@ -366,8 +365,6 @@ class HttpReadAloudService : BaseReadAloudService(),
     private var preDownloadJob: Job? = null
     private var playIndexJob: Job? = null
     private var playbackGeneration = 0L
-    private var nextSynthesisIndex = -1
-    private var sherpaIdleReleaseJob: Job? = null
     private var synthesisNeedsRestart = false
     private var paragraphIntervalJob: Coroutine<*>? = null
     private var paragraphResumeJob: Coroutine<*>? = null
@@ -394,27 +391,8 @@ class HttpReadAloudService : BaseReadAloudService(),
         }
     }
 
-    private fun isLocalSherpaTts(httpTts: HttpTTS? = ReadAloud.httpTTS): Boolean =
-        SherpaOfflineTtsEngine.isSherpaUrl(httpTts?.url)
-
-    private fun cancelSherpaIdleRelease() {
-        sherpaIdleReleaseJob?.cancel()
-        sherpaIdleReleaseJob = null
-    }
-
-    private fun scheduleSherpaIdleRelease() {
-        cancelSherpaIdleRelease()
-        sherpaIdleReleaseJob = lifecycleScope.launch {
-            delay(SHERPA_IDLE_RELEASE_DELAY_MS)
-            if (pause) {
-                withContext(IO) { SherpaOfflineTtsEngine.release() }
-            }
-        }
-    }
-
     override fun onDestroy() {
         super.onDestroy()
-        cancelSherpaIdleRelease()
         downloadTask?.cancel()
         preDownloadJob?.cancel()
         audioDownloadTask?.cancel()
@@ -427,7 +405,6 @@ class HttpReadAloudService : BaseReadAloudService(),
         exoPlayer.release()
         cache.release()
         Coroutine.async {
-            SherpaOfflineTtsEngine.release()
             systemTtsFileSynthesizer.close()
             removeCacheFile()
         }
@@ -435,7 +412,6 @@ class HttpReadAloudService : BaseReadAloudService(),
 
     override fun play() {
         playbackGeneration++
-        cancelSherpaIdleRelease()
         pageChanged = false
         exoPlayer.stop()
         resetPitchSchedule()
@@ -549,8 +525,6 @@ class HttpReadAloudService : BaseReadAloudService(),
 
     override fun playStop() {
         playbackGeneration++
-        nextSynthesisIndex = -1
-        cancelSherpaIdleRelease()
         synthesisNeedsRestart = false
         downloadTask?.cancel()
         playIndexJob?.cancel()
@@ -925,35 +899,20 @@ class HttpReadAloudService : BaseReadAloudService(),
         }
     }
 
-    private fun downloadAndPlayAudios(
-        startIndex: Int = nowSpeak,
-        resetPlayer: Boolean = true,
-    ) {
-        if (resetPlayer) {
-            exoPlayer.clearMediaItems()
-        }
-        cancelSherpaIdleRelease()
+    private fun downloadAndPlayAudios() {
+        exoPlayer.clearMediaItems()
         downloadTask?.cancel()
         preDownloadJob?.cancel()
-        nextSynthesisIndex = startIndex
         val bookUrl = bookSession.book?.bookUrl
         val generation = playbackGeneration
         downloadTask = execute {
             downloadTaskActiveLock.withLock {
                 ensureActive()
                 val httpTts = ReadAloud.httpTTS ?: throw NoStackTraceException("tts is null")
-                val localSherpa = isLocalSherpaTts(httpTts)
 
                 contentList.forEachIndexed { index, _ ->
                     ensureActive()
-                    if (index < startIndex) return@forEachIndexed
-                    if (localSherpa) {
-                        while (shouldThrottleLocalSherpaSynthesis(index, nowSpeak, pause)) {
-                            ensureActive()
-                            delay(LOCAL_SHERPA_LOOKAHEAD_POLL_MS)
-                        }
-                        if (pause) return@execute
-                    }
+                    if (index < nowSpeak) return@forEachIndexed
                     val synthesis = cueSynthesisFor(index, httpTts, stream = false)
                         ?: return@forEachIndexed
                     val downloaded = downloadedSpeechItem(bookUrl, synthesis)
@@ -1035,10 +994,8 @@ class HttpReadAloudService : BaseReadAloudService(),
                     }
                     val mediaItem = downloaded ?: MediaItem.Builder()
                         .setUri(Uri.fromFile(speakFileForPlay(fileName))).setTag(synthesis.position).build()
-                    val added = withContext(Main) {
-                        if (generation != playbackGeneration || (localSherpa && pause)) {
-                            return@withContext false
-                        }
+                    launch(Main) {
+                        if (generation != playbackGeneration) return@launch
                         if (readAloudSettings.ttsParagraphInterval > 0) {
                             if (index == nowSpeak && exoPlayer.mediaItemCount == 0 && !paragraphGapPending) {
                                 exoPlayer.setMediaItem(mediaItem)
@@ -1056,17 +1013,12 @@ class HttpReadAloudService : BaseReadAloudService(),
                                 exoPlayer.addMediaItem(mediaItem)
                             }
                         }
-                        nextSynthesisIndex = index + 1
-                        true
                     }
-                    if (!added) return@execute
                 }
                 // 当前章所有段落均已合成完成（间隔模式仅当前段入队），才启动后续章节的预合成，避免抢占当前章的 TTS 配额与带宽
                 ensureActive()
-                if (!localSherpa) {
-                    launch(Main) {
-                        launchPreDownload(httpTts)
-                    }
+                launch(Main) {
+                    launchPreDownload(httpTts)
                 }
             }
         }.onError {
@@ -1672,9 +1624,6 @@ class HttpReadAloudService : BaseReadAloudService(),
 
     private fun hasFileSynthesisCue(): Boolean {
         val default = ReadAloud.httpTTS ?: return false
-        if (SherpaOfflineTtsEngine.isSherpaUrl(default.url)) {
-            return true
-        }
         if (playbackQueue.isEmpty) {
             return needsFileSynthesis(listOf(voiceForCue(playbackQueue, 0, default).engineType))
         }
@@ -2026,11 +1975,6 @@ class HttpReadAloudService : BaseReadAloudService(),
         super.pauseReadAloud(abandonFocus)
         paragraphIntervalJob?.cancel()
         paragraphResumeJob?.cancel()
-        if (isLocalSherpaTts()) {
-            downloadTask?.cancel()
-            preDownloadJob?.cancel()
-            scheduleSherpaIdleRelease()
-        }
         kotlin.runCatching {
             playIndexJob?.cancel()
             exoPlayer.pause()
@@ -2038,7 +1982,6 @@ class HttpReadAloudService : BaseReadAloudService(),
     }
 
     override fun resumeReadAloud() {
-        cancelSherpaIdleRelease()
         if (resumeAfterPreparation()) return
         if (synthesisNeedsRestart) {
             play()
@@ -2049,25 +1992,12 @@ class HttpReadAloudService : BaseReadAloudService(),
             if (pageChanged) {
                 play()
             } else if (exoPlayer.mediaItemCount == 0) {
-                if (downloadTask?.isActive == true || !isLocalSherpaTts()) {
-                    // 段间停顿或等文件时暂停过：没有媒体可供 ExoPlayer.play() 恢复。
-                    // 重新接续当前格，保留仍在进行的本章合成。
-                    playNextParagraph()
-                } else {
-                    play()
-                }
+                // 段间停顿或等文件时暂停过：没有媒体可供 ExoPlayer.play() 恢复。
+                // 重新接续当前格，保留仍在进行的本章合成。
+                playNextParagraph()
             } else {
-                if (exoPlayer.playbackState == Player.STATE_IDLE) {
-                    exoPlayer.prepare()
-                }
                 exoPlayer.play()
                 upPlayPos()
-                if (isLocalSherpaTts() &&
-                    nextSynthesisIndex in 0..contentList.lastIndex &&
-                    downloadTask?.isActive != true
-                ) {
-                    downloadAndPlayAudios(startIndex = nextSynthesisIndex, resetPlayer = false)
-                }
             }
         }
     }
@@ -2302,14 +2232,3 @@ private const val SPEAK_FILE_WAIT_MILLIS = 60_000L
 internal fun needsFileSynthesis(engineTypes: Iterable<String>): Boolean = engineTypes.any {
     it == ReadAloudVoice.ENGINE_SYSTEM || it == ReadAloudVoice.ENGINE_CLOUD
 }
-
-internal const val LOCAL_SHERPA_LOOKAHEAD_CUES = 3
-private const val LOCAL_SHERPA_LOOKAHEAD_POLL_MS = 250L
-private const val SHERPA_IDLE_RELEASE_DELAY_MS = 15_000L
-
-internal fun shouldThrottleLocalSherpaSynthesis(
-    targetIndex: Int,
-    currentIndex: Int,
-    isPaused: Boolean,
-    lookahead: Int = LOCAL_SHERPA_LOOKAHEAD_CUES,
-): Boolean = !isPaused && targetIndex > currentIndex + lookahead.coerceAtLeast(1)
