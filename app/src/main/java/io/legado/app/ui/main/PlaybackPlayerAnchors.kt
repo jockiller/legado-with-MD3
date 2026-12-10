@@ -38,3 +38,22 @@ internal fun shouldHandleActivityBack(
     playerPresent: Boolean,
 ): Boolean =
     !predictiveBackEnabled && !playerPresent
+
+/** 进程重建或通知直达朗读播放浮层时，只有服务或书籍会话仍存活才允许展示浮层。 */
+internal fun hasRestorableReadAloudSession(
+    serviceRunning: Boolean,
+    hasBookSession: Boolean,
+): Boolean = serviceRunning || hasBookSession
+
+/** Activity 重建时按存活会话过滤恢复出来的朗读浮层可见状态，避免出现无主空面板。 */
+internal fun resolveRestoredReadAloudPlayerVisible(
+    savedVisible: Boolean,
+    serviceRunning: Boolean,
+    hasBookSession: Boolean,
+): Boolean = savedVisible && hasRestorableReadAloudSession(serviceRunning, hasBookSession)
+
+/** 全屏播放浮层覆盖期间，底层导航路由不再是可响应返回键或交互的顶层目的地。 */
+internal fun isUnderlayRouteTopForInput(
+    isBackStackTop: Boolean,
+    playerOverlayPresent: Boolean,
+): Boolean = isBackStackTop && !playerOverlayPresent

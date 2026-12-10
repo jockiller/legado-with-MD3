@@ -49,11 +49,13 @@ import io.legado.app.domain.model.settings.AppUiConfiguration
 import io.legado.app.feature.reader.platform.ReaderPerfTrace
 import io.legado.app.model.AudioPlay
 import io.legado.app.model.Download
+import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadAloudSessionStore
 import io.legado.app.model.ReadBook
 import io.legado.app.feature.about.ThirdPartyLicensesScreen
 import io.legado.app.model.SourceCallBack
 import io.legado.app.service.AudioPlayService
+import io.legado.app.service.BaseReadAloudService
 import io.legado.app.ui.about.AboutEffect
 import io.legado.app.ui.about.AboutScreen
 import io.legado.app.ui.about.AboutViewModel
@@ -311,6 +313,7 @@ fun MainActivity.mainEntryProvider(
     readAloudMorph: ReadAloudMorphState?,
     homePlaybackCapsuleEnabled: Boolean,
     capsuleAnchorPreview: io.legado.app.domain.model.PlaybackCapsuleState?,
+    playerOverlayPresent: Boolean = false,
 ) = mainPaneEntryProvider(backStack, panesEnabled, navRouteTracker, navigateToRoute) {
     entry<MainRouteToc> { route ->
         // VM 提到 entry 里，是为了让「规则列表选好的规则」能从这里回灌（SaveTocRegex）。
@@ -1034,9 +1037,12 @@ fun MainActivity.mainEntryProvider(
                 },
                 animatedVisibilityScope = LocalNavAnimatedContentScope.current,
                 sharedCoverKey = route.sharedCoverKey,
-                isTopRoute = (backStack.lastOrNull() as? MainRouteReadBook)?.let {
-                    route.bookUrl == null || it.bookUrl == route.bookUrl
-                } ?: false,
+                isTopRoute = isUnderlayRouteTopForInput(
+                    isBackStackTop = (backStack.lastOrNull() as? MainRouteReadBook)?.let {
+                        route.bookUrl == null || it.bookUrl == route.bookUrl
+                    } ?: false,
+                    playerOverlayPresent = playerOverlayPresent,
+                ),
                 onEffectsReady = { effectsReady.complete(Unit) },
                 onOpenToc = { bookUrl, page -> onNavigateToRoute(MainRouteToc(bookUrl, page)) },
                 onOpenTocRulePreview = { bookUrl, tocRegex ->
@@ -1204,7 +1210,10 @@ fun MainActivity.mainEntryProvider(
                 },
                 animatedVisibilityScope = LocalNavAnimatedContentScope.current,
                 sharedCoverKey = route.sharedCoverKey,
-                isTopRoute = backStack.lastOrNull() == route,
+                isTopRoute = isUnderlayRouteTopForInput(
+                    isBackStackTop = backStack.lastOrNull() == route,
+                    playerOverlayPresent = playerOverlayPresent,
+                ),
                 onFinish = {
                     MainNavigator.navigateBack(
                         this@mainEntryProvider,
@@ -1292,7 +1301,15 @@ fun MainActivity.mainEntryProvider(
 
     entry<MainRouteReadAloudPlayer>(metadata = modalOverlayEntryMetadata()) {
         LaunchedEffect(Unit) {
-            ReadAloudPlayerOverlayBus.request(PlaybackCapsuleState(source = PlaybackCapsuleSource.ReadAloud))
+            if (hasRestorableReadAloudSession(
+                    serviceRunning = BaseReadAloudService.isRun,
+                    hasBookSession = ReadAloud.bookSession.book != null,
+                )
+            ) {
+                ReadAloudPlayerOverlayBus.request(
+                    PlaybackCapsuleState(source = PlaybackCapsuleSource.ReadAloud)
+                )
+            }
             if (backStack.size > 1) onNavigateBack() else backStack[0] = MainRouteHome
         }
     }
@@ -1320,7 +1337,10 @@ fun MainActivity.mainEntryProvider(
         )
         SearchContentRouteScreen(
             viewModel = viewModel,
-            isTopRoute = backStack.lastOrNull() == route,
+            isTopRoute = isUnderlayRouteTopForInput(
+                isBackStackTop = backStack.lastOrNull() == route,
+                playerOverlayPresent = playerOverlayPresent,
+            ),
             autoFocus = route.autoFocus,
             onBack = { if (backStack.lastOrNull() == route) onNavigateBack() },
         )

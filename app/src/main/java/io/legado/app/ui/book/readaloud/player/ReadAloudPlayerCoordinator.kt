@@ -78,8 +78,13 @@ class ReadAloudPlayerCoordinator(
      * 改变快照内容。这里去重，避免每次进度事件都让下游 `flatMapLatest` 重新订阅 Room 章节流、
      * 重建目录列表实例（对照 `AudioPlayCoordinator.chapters` 的同名处理）。
      */
-    private val bookState = merge(bookChanges, refreshRequests, configChanges,
-        ReadAloud.bookSession.state.map { })
+    private val bookState = merge(
+        bookChanges,
+        refreshRequests,
+        configChanges,
+        ReadAloud.bookSession.state.map { },
+        ReadBook.snapshot.map { },
+    )
         .map { snapshotBook() }
         .distinctUntilChanged()
 
@@ -153,6 +158,16 @@ class ReadAloudPlayerCoordinator(
         ReadAloud.idleExoPlayerChain,
     ) { session, (book, chapters, bindings), settings, voicesList, _ ->
         val playback = session.playback
+        val bookSessionState = ReadAloud.bookSession.state.value
+        val effectiveProgress = resolveEffectiveReadAloudPlaybackProgress(
+            sessionStatus = session.status,
+            playbackPosition = playback.chapterPosition,
+            playbackLength = playback.chapterLength,
+            hasBookSession = bookSessionState.book != null,
+            bookSessionPosition = bookSessionState.chapterPosition,
+            readerPosition = ReadBook.durChapterPos,
+            bookChapterLength = book.chapterLength,
+        )
         val currentEngine = (ReadAloud.bookSession.book ?: ReadBook.book)?.getTtsEngine()
             ?: settings.ttsEngine
         val voiceItems = mapVoiceItems(voicesList, bindings, currentEngine)
@@ -167,8 +182,8 @@ class ReadAloudPlayerCoordinator(
             chapters = chapters,
             chapterText = book.chapterText,
             textLines = book.textLines,
-            chapterPosition = playback.chapterPosition,
-            chapterLength = playback.chapterLength.coerceAtLeast(1),
+            chapterPosition = effectiveProgress.chapterPosition,
+            chapterLength = effectiveProgress.chapterLength,
             playbackText = playback.text,
             engineName = playback.engineName,
             speakerName = playback.characterName.ifBlank { playback.roleType.storageValue },
@@ -195,6 +210,16 @@ class ReadAloudPlayerCoordinator(
         val book = snapshotBook()
         val session = sessionStore.state.value
         val playback = session.playback
+        val bookSessionState = ReadAloud.bookSession.state.value
+        val effectiveProgress = resolveEffectiveReadAloudPlaybackProgress(
+            sessionStatus = session.status,
+            playbackPosition = playback.chapterPosition,
+            playbackLength = playback.chapterLength,
+            hasBookSession = bookSessionState.book != null,
+            bookSessionPosition = bookSessionState.chapterPosition,
+            readerPosition = ReadBook.durChapterPos,
+            bookChapterLength = book.chapterLength,
+        )
         return ReadAloudPlayerSourceState(
             bookUrl = book.bookUrl,
             bookName = book.bookName,
@@ -206,8 +231,8 @@ class ReadAloudPlayerCoordinator(
             chapters = persistentListOf(),
             chapterText = book.chapterText,
             textLines = book.textLines,
-            chapterPosition = playback.chapterPosition,
-            chapterLength = playback.chapterLength.coerceAtLeast(1),
+            chapterPosition = effectiveProgress.chapterPosition,
+            chapterLength = effectiveProgress.chapterLength,
             playbackText = playback.text,
             engineName = playback.engineName,
             speakerName = playback.characterName.ifBlank { playback.roleType.storageValue },
@@ -240,6 +265,7 @@ class ReadAloudPlayerCoordinator(
         val input = if (ReadAloud.bookSession.book != null) ReadAloud.bookSession.input
             else ReadBook.readerChapterInputWindow.current
         val chapter = input?.let(::chapterSnapshot)
+        val semanticContent = input?.source?.semanticContent.orEmpty()
         return BookState(
             bookUrl = book?.bookUrl.orEmpty(),
             bookName = book?.name.orEmpty(),
@@ -248,7 +274,8 @@ class ReadAloudPlayerCoordinator(
             sourceOrigin = book?.origin,
             chapterIndex = chapter?.chapterIndex ?: -1,
             chapterTitle = chapter?.title.orEmpty(),
-            chapterText = input?.source?.semanticContent.orEmpty(),
+            chapterText = semanticContent,
+            chapterLength = chapter?.chapterLength ?: semanticContent.length,
             textLines = chapter?.textLines ?: persistentListOf(),
         )
     }
@@ -289,6 +316,8 @@ class ReadAloudPlayerCoordinator(
         val snapshot = ChapterSnapshot(
             chapterIndex = chapter.chapterIndex,
             title = chapter.title,
+            chapterLength = chapter.chapterLength.takeIf { it > 0 }
+                ?: input.source.semanticContent.length,
             textLines = chapter.paragraphs.mapNotNull { paragraph ->
                 paragraph.text.replace(Regex("[袮祢꧁\uFFFC]"), " ").trim()
                     .takeIf(String::isNotEmpty)?.let {
@@ -510,6 +539,7 @@ class ReadAloudPlayerCoordinator(
         val chapterIndex: Int,
         val chapterTitle: String,
         val chapterText: String,
+        val chapterLength: Int,
         val textLines: ImmutableList<ReadAloudTextLineUi>,
     )
 
@@ -526,6 +556,7 @@ class ReadAloudPlayerCoordinator(
     private data class ChapterSnapshot(
         val chapterIndex: Int,
         val title: String,
+        val chapterLength: Int,
         val textLines: ImmutableList<ReadAloudTextLineUi>,
     )
 }
@@ -610,4 +641,39 @@ internal fun isReadAloudVoiceSelected(
                 voice.engineId
 
     else -> false
+}
+
+internal data class EffectiveReadAloudProgress(
+    val chapterPosition: Int,
+    val chapterLength: Int,
+)
+
+/**
+ * 服务停止或尚未产出进度时，回退到会话或阅读器的章节位置与正文总长，
+ * 避免播放器在已有正文时退化为 `0 / 1` 或一直显示“正在准备朗读内容…”。
+ */
+internal fun resolveEffectiveReadAloudPlaybackProgress(
+    sessionStatus: ReadAloudSessionStatus,
+    playbackPosition: Int,
+    playbackLength: Int,
+    hasBookSession: Boolean,
+    bookSessionPosition: Int,
+    readerPosition: Int,
+    bookChapterLength: Int,
+): EffectiveReadAloudProgress {
+    if (sessionStatus != ReadAloudSessionStatus.Idle && playbackLength > 0) {
+        val safeLength = playbackLength.coerceAtLeast(1)
+        return EffectiveReadAloudProgress(
+            chapterPosition = playbackPosition.coerceIn(0, safeLength),
+            chapterLength = safeLength,
+        )
+    }
+    if (bookChapterLength <= 0) {
+        return EffectiveReadAloudProgress(chapterPosition = 0, chapterLength = 1)
+    }
+    val fallbackPosition = if (hasBookSession) bookSessionPosition else readerPosition
+    return EffectiveReadAloudProgress(
+        chapterPosition = fallbackPosition.coerceIn(0, bookChapterLength),
+        chapterLength = bookChapterLength,
+    )
 }

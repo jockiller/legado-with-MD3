@@ -74,6 +74,7 @@ fun ReadAloudPlayerMorphHost(
     visible: Boolean,
     awaitCapsuleAnchor: Boolean = false,
     predictiveBackEnabled: Boolean = true,
+    canRestorePlayer: () -> Boolean = { true },
     onDismiss: () -> Unit,
     onRestore: () -> Unit,
     onSwitchToClassic: (bookUrl: String) -> Unit,
@@ -105,6 +106,7 @@ fun ReadAloudPlayerMorphHost(
     val expanded by remember { derivedStateOf { morph.expanded } }
     val currentDismiss by rememberUpdatedState(onDismiss)
     val currentRestore by rememberUpdatedState(onRestore)
+    val currentCanRestore by rememberUpdatedState(canRestorePlayer)
     val currentSwitch by rememberUpdatedState(onSwitchToClassic)
     val currentOpenTtsEnginesAndVoices by rememberUpdatedState(onOpenTtsEnginesAndVoices)
     val currentOpenTtsCache by rememberUpdatedState(onOpenTtsCache)
@@ -203,8 +205,10 @@ fun ReadAloudPlayerMorphHost(
                     collapsePlayer()
                 } else {
                     pendingConfigReturn = null
-                    configWaitsForPlayer = true
-                    currentRestore()
+                    if (currentCanRestore()) {
+                        configWaitsForPlayer = true
+                        currentRestore()
+                    }
                 }
             }
             pending.isInSubRoute(navBackStack) -> {

@@ -24,6 +24,7 @@ import io.legado.app.domain.model.settings.AppUiConfiguration
 import io.legado.app.domain.usecase.CoverAlbumUseCase
 import io.legado.app.help.config.AppConfigStore
 import io.legado.app.ui.book.readaloud.morph.ReadAloudMorphState
+import io.legado.app.ui.main.isUnderlayRouteTopForInput
 import io.legado.app.ui.main.shouldHandleActivityBack
 import io.legado.app.ui.theme.AppTheme
 import io.legado.app.ui.widget.components.text.AppText
@@ -52,6 +53,85 @@ class PlayerMorphHostInteractionTest {
         verifyBack(false, false)
         verifyBack(true, true)
         verifyBack(false, true, initialProgress = 0f)
+        verifyRecreatedUnderlayBack()
+    }
+
+    private fun verifyRecreatedUnderlayBack() {
+        val application = RuntimeEnvironment.getApplication()
+        AppConfigStore.init(application)
+        stopKoin()
+        startKoin {
+            modules(module {
+                single {
+                    CoverAlbumUseCase(
+                        CoverAlbumRepository(
+                            application,
+                            SettingsRepository()
+                        )
+                    )
+                }
+            })
+        }
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        var visible by mutableStateOf(true)
+        var underlayMounted by mutableStateOf(false)
+        val morph = ReadAloudMorphState(Animatable(1f), Density(1f))
+        var underlayBacks = 0
+        var dismissals = 0
+        try {
+            activity.setContent {
+                CompositionLocalProvider(LocalInspectionMode provides true) {
+                    AppTheme(AppUiConfiguration(), applyBackground = false) {
+                        val present by remember { derivedStateOf { visible || morph.progress.value > 0f } }
+                        Box(Modifier.fillMaxSize()) {
+                            PlayerMorphHost(
+                                appearance = PlayerMorphAppearance("Book", "", null, null, 0),
+                                playerTheme = null, morph = morph, visible = visible,
+                                awaitCapsuleAnchor = true,
+                                predictiveBackEnabled = true,
+                                onDismiss = { dismissals++; visible = false },
+                            ) { AppText("Player controls") }
+                            // 模拟进程重建时底层阅读页晚几帧完成门控后再注册自己的 BackHandler
+                            if (underlayMounted) {
+                                BackHandler(
+                                    enabled = isUnderlayRouteTopForInput(
+                                        isBackStackTop = true,
+                                        playerOverlayPresent = present,
+                                    )
+                                ) { underlayBacks++ }
+                            }
+                        }
+                    }
+                }
+            }
+            fun frames(count: Int) {
+                repeat(count) {
+                    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(32))
+                    val decor = activity.window.decorView
+                    decor.measure(
+                        View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+                    )
+                    decor.layout(0, 0, 1080, 1920)
+                }
+            }
+            frames(3)
+            underlayMounted = true
+            frames(3)
+            activity.onBackPressedDispatcher.onBackPressed()
+            frames(90)
+            assertEquals("Underlay route must not intercept first back", 0, underlayBacks)
+            assertEquals(1, dismissals)
+            assertFalse(visible)
+            assertEquals(0f, morph.progress.value)
+
+            activity.onBackPressedDispatcher.onBackPressed()
+            assertEquals(1, underlayBacks)
+        } finally {
+            controller.pause().stop().destroy()
+            stopKoin()
+        }
     }
 
     private fun verifyBack(

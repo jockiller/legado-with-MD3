@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -88,7 +89,9 @@ import io.legado.app.help.http.LocalNetworkBlockedNotifier
 import io.legado.app.help.storage.Backup
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.model.AudioPlay
+import io.legado.app.model.ReadAloud
 import io.legado.app.model.VideoPlay
+import io.legado.app.service.BaseReadAloudService
 import io.legado.app.service.WebService
 import io.legado.app.ui.widget.components.modalBottomSheet.MarkdownSheet
 import io.legado.app.ui.book.audio.AudioPlayViewModel
@@ -516,7 +519,13 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra(MainIntent.EXTRA_OPEN_READ_ALOUD_PLAYER, false)) {
-            ReadAloudPlayerOverlayBus.request()
+            if (hasRestorableReadAloudSession(
+                    serviceRunning = BaseReadAloudService.isRun,
+                    hasBookSession = ReadAloud.bookSession.book != null,
+                )
+            ) {
+                ReadAloudPlayerOverlayBus.request()
+            }
             return
         }
         if (intent.getBooleanExtra(MainIntent.EXTRA_WEB_SERVICE_LOCAL_NETWORK, false)) {
@@ -641,12 +650,6 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                 .consumeWindowInsets(mainAdaptiveInsets)
         } ?: Modifier.fillMaxSize()
         SideEffect { navRouteTracker.onBackStackChanged(backStack) }
-        // Nav3 的默认 contentKey 还带路由类型，所以按同一规则重建一个 NavEntry 来比对栈顶。
-        // 覆盖层场景用它决定「是不是最上面那层」，双栏场景用它决定左栏是展开还是收拢。
-        val isTopEntry: (Any) -> Boolean = { contentKey ->
-            backStack.lastOrNull()?.let { top -> NavEntry(top) {}.contentKey == contentKey } == true
-        }
-
         // 悬浮胶囊是全局叠层：数据来自全局朗读会话与设置，不依赖阅读器是否在栈上。
         val pageShellPlayerViewModel: ReadAloudPlayerViewModel =
             org.koin.compose.koinInject()
@@ -660,10 +663,29 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         val initialAudioRoute =
             remember { MainNavigator.resolveStartRoute(intent) as? MainRouteAudioPlay }
         var initialAudioHandled by rememberSaveable { mutableStateOf(false) }
-        var readAloudPlayerVisible by rememberSaveable {
+        val hasLiveReadAloudSession = {
+            hasRestorableReadAloudSession(
+                serviceRunning = BaseReadAloudService.isRun,
+                hasBookSession = ReadAloud.bookSession.book != null,
+            )
+        }
+        val readAloudVisibilitySaver = remember {
+            Saver<Boolean, Boolean>(
+                save = { it },
+                restore = { saved ->
+                    resolveRestoredReadAloudPlayerVisible(
+                        savedVisible = saved,
+                        serviceRunning = BaseReadAloudService.isRun,
+                        hasBookSession = ReadAloud.bookSession.book != null,
+                    )
+                },
+            )
+        }
+        var readAloudPlayerVisible by rememberSaveable(stateSaver = readAloudVisibilitySaver) {
             mutableStateOf(
                 initialAudioRoute == null &&
-                        intent.getBooleanExtra(MainIntent.EXTRA_OPEN_READ_ALOUD_PLAYER, false)
+                        intent.getBooleanExtra(MainIntent.EXTRA_OPEN_READ_ALOUD_PLAYER, false) &&
+                        hasLiveReadAloudSession()
             )
         }
         var audioPlayerVisible by rememberSaveable { mutableStateOf(initialAudioRoute != null) }
@@ -720,6 +742,8 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
             ReadAloudPlayerOverlayBus.events.collect { openPlayer(it) }
         }
         val playerVisible = readAloudPlayerVisible || audioPlayerVisible
+        val playerOverlayPresent = playerVisible || morphPresent
+        val currentPlayerOverlayPresent by rememberUpdatedState(playerOverlayPresent)
 
         /**
          * 听书/朗读播放页是全屏浮层而不是导航栈上的页面：从阅读器进来时系统栏可能已被
@@ -760,7 +784,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                 playbackCapsuleState.source == null || matchingCapsule,
             )
             if (!pageShellShowCapsule) readAloudMorph.clearStartAnchors()
-            isPlaybackOverlayVisible = playerVisible || morphPresent
+            isPlaybackOverlayVisible = playerOverlayPresent
         }
         // 只用于首帧锚点布局，不把尚未启动的朗读伪装成正在播放。
         val capsuleAnchorPreview = if (playerVisible && pageShellShowCapsule) {
@@ -837,6 +861,15 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                     MainNavigator.onBackStackChanged()
                 }
         }
+        // Nav3 的默认 contentKey 还带路由类型，所以按同一规则重建一个 NavEntry 来比对栈顶。
+        // 覆盖层场景用它决定「是不是最上面那层」，双栏场景用它决定左栏是展开还是收拢。
+        val isTopEntry: (Any) -> Boolean = { contentKey ->
+            isUnderlayRouteTopForInput(
+                isBackStackTop = backStack.lastOrNull()
+                    ?.let { top -> NavEntry(top) {}.contentKey == contentKey } == true,
+                playerOverlayPresent = currentPlayerOverlayPresent,
+            )
+        }
         SharedTransitionLayout {
             // 启动验证做成单独的 screen：门槛未过时完全不组合应用界面，
             // 因此验证页背后看不到书架/阅读界面，也没有可交互的入口
@@ -845,7 +878,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .playerUnderlaySemantics(playerVisible || morphPresent)
+                            .playerUnderlaySemantics(playerOverlayPresent)
                     ) {
                         NavDisplay(
                             modifier = adaptiveDisplayModifier.onGloballyPositioned {
@@ -1014,6 +1047,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                                 readAloudMorph = readAloudMorph.takeIf { useHomeCapsule },
                                 homePlaybackCapsuleEnabled = useHomeCapsule,
                                 capsuleAnchorPreview = capsuleAnchorPreview,
+                                playerOverlayPresent = playerOverlayPresent,
                             )
                         )
                     }
@@ -1045,6 +1079,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                         visible = readAloudPlayerVisible,
                         awaitCapsuleAnchor = pageShellShowCapsule,
                         predictiveBackEnabled = configuration.appShell.predictiveBackEnabled,
+                        canRestorePlayer = hasLiveReadAloudSession,
                         onDismiss = { readAloudPlayerVisible = false },
                         onRestore = { readAloudPlayerVisible = true },
                         onSwitchToClassic = { bookUrl ->
@@ -1114,7 +1149,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                 BackHandler(
                     enabled = shouldHandleActivityBack(
                         predictiveBackEnabled = configuration.appShell.predictiveBackEnabled,
-                        playerPresent = playerVisible || morphPresent,
+                        playerPresent = playerOverlayPresent,
                     )
                 ) {
                     MainNavigator.navigateBack(this@MainActivity, backStack)

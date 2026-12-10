@@ -266,9 +266,7 @@ class ReadAloudPlayerViewModel(
         bgMode: Int,
         sheet: ReadAloudPlayerSheet?,
     ): ReadAloudPlayerUiState {
-        val activeIndex = source.textLines.indexOfLast {
-            it.chapterPosition <= source.chapterPosition
-        }
+        val activeIndex = resolveActiveReadAloudLineIndex(source.textLines, source.chapterPosition)
         val chapters = chaptersOf(source.chapters)
         return ReadAloudPlayerUiState(
             bookUrl = source.bookUrl,
@@ -342,3 +340,16 @@ private fun toReadAloudSettingsUiState(
     readAloudParagraphInterval = aloud.ttsParagraphInterval,
     audioCacheCleanTime = aloud.audioCacheCleanTime,
 )
+
+/**
+ * 章节正文非空时，如果当前偏移落在首行之前（例如前导空白或未开播前的初始偏移 0），
+ * 落到第 0 行，避免封面页在正文已就绪时误显示“正在准备朗读内容…”。
+ */
+internal fun resolveActiveReadAloudLineIndex(
+    textLines: List<ReadAloudTextLineUi>,
+    chapterPosition: Int,
+): Int {
+    if (textLines.isEmpty()) return -1
+    val index = textLines.indexOfLast { it.chapterPosition <= chapterPosition }
+    return if (index >= 0) index else 0
+}

@@ -65,4 +65,55 @@ class PlaybackPlayerAnchorsTest {
         assertTrue(shouldHandleActivityBack(false, playerPresent = false))
         assertFalse(shouldHandleActivityBack(true, playerPresent = false))
     }
+
+    @Test
+    fun restoredReadAloudPlayerRequiresLiveServiceOrBookSession() {
+        assertFalse(
+            hasRestorableReadAloudSession(
+                serviceRunning = false,
+                hasBookSession = false,
+            )
+        )
+        assertTrue(
+            hasRestorableReadAloudSession(
+                serviceRunning = true,
+                hasBookSession = false,
+            )
+        )
+        assertTrue(
+            hasRestorableReadAloudSession(
+                serviceRunning = false,
+                hasBookSession = true,
+            )
+        )
+        assertFalse(
+            resolveRestoredReadAloudPlayerVisible(
+                savedVisible = true,
+                serviceRunning = false,
+                hasBookSession = false,
+            )
+        )
+        assertTrue(
+            resolveRestoredReadAloudPlayerVisible(
+                savedVisible = true,
+                serviceRunning = true,
+                hasBookSession = false,
+            )
+        )
+        assertFalse(
+            resolveRestoredReadAloudPlayerVisible(
+                savedVisible = false,
+                serviceRunning = true,
+                hasBookSession = true,
+            )
+        )
+    }
+
+    @Test
+    fun underlayRouteYieldsBackAndTopPriorityWhilePlayerOverlayIsPresent() {
+        assertFalse(isUnderlayRouteTopForInput(isBackStackTop = true, playerOverlayPresent = true))
+        assertFalse(isUnderlayRouteTopForInput(isBackStackTop = false, playerOverlayPresent = true))
+        assertFalse(isUnderlayRouteTopForInput(isBackStackTop = false, playerOverlayPresent = false))
+        assertTrue(isUnderlayRouteTopForInput(isBackStackTop = true, playerOverlayPresent = false))
+    }
 }
