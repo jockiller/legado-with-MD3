@@ -79,7 +79,7 @@ jobs:
             echo "BASE_VERSION=${BASE_VERSION}"
             echo "SHORT_SHA=${SHORT_SHA}"
             echo "COMMIT_NUMBER=${COMMIT_NUMBER}"
-            echo "APP_VERSION_NAME=${BASE_VERSION}-custom"
+            echo "APP_VERSION_NAME=${BASE_VERSION}"
             echo "RELEASE_TAG=custom-v${BASE_VERSION}-${SHORT_SHA}"
           } >> "$GITHUB_ENV"
 

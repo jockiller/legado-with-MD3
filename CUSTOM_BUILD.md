@@ -50,6 +50,8 @@ git push origin custom/sherpa-tts
 
 ## 五、本地构建与校验
 
+本地与 CI 构建都会自动使 `versionName` 跟随原版 `app/version.properties`，并自动将 `versionCode` 计算为 `40000 + git rev-list --count HEAD`，无需手动传入 `COMMIT_NUMBER` 即可覆盖安装。
+
 首次在新目录构建前，先初始化子模块与 UI 依赖：
 
 ```bash
